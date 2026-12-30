@@ -1,5 +1,4 @@
 const chunk = new Uint8Array(65536);
-crypto.getRandomValues(chunk);
 const head = { "cache-control": "no-store, no-transform" };
 
 export default {
@@ -22,6 +21,7 @@ export default {
     }
     if (url.pathname === "/api/ping") return new Response(null, { status: 204, headers: head });
     if (url.pathname === "/api/down") {
+      crypto.getRandomValues(chunk);
       let left = 25e6;
       const body = new ReadableStream({
         pull(c) {
