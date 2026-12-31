@@ -6,6 +6,8 @@
 <title>PixelNet: check your connection</title>
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#000000">
 <link href="https://fonts.googleapis.com/css2?family=Pixelify+Sans:wght@700&family=DotGothic16&display=swap" rel="stylesheet">
 <style>
 :root{--bg:#000;--g:#33ff66;--dim:#0f7a32;--warn:#ffd23f;color-scheme:dark}
@@ -35,7 +37,7 @@ section{animation:boot .35s steps(6)}
 h1::after{content:"\2588";animation:blink 1s steps(1) infinite}
 @keyframes blink{50%{opacity:0}}
 @media(prefers-reduced-motion:reduce){section,h1::after{animation:none}}
-.h{margin:0 0 12px}.h b{display:block;height:8px;background:var(--g)}.h b+b{background:var(--dim);margin-top:2px}
+.h{margin:0 0 12px}.h b{display:block;height:8px;background:var(--g)}.h b+b{background:#ffd23f;margin-top:2px}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;margin-top:16px}
 .stats.small{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}
 .stats>div{border:3px solid var(--dim);padding:10px}
@@ -46,6 +48,9 @@ canvas{display:block;width:100%;image-rendering:pixelated;margin-top:8px}
 #pin{position:absolute;width:12px;height:12px;margin:-6px;background:#ffd23f;box-shadow:0 0 0 3px #000,0 0 0 6px #ffd23f;animation:blink 1s steps(1) infinite}
 #pin[hidden]{display:none}
 @media(prefers-reduced-motion:reduce){#pin{animation:none}}
+.bad{color:#ff4d4d}
+#halt{color:#ff4d4d;border-color:#ff4d4d}#halt:hover{background:#ff4d4d;color:#000}
+.stats.small>div,#latOut dd{color:#33ddff}.stats.small>div{border-color:#14708a}
 </style>
 </head>
 <body>
@@ -65,6 +70,7 @@ canvas{display:block;width:100%;image-rendering:pixelated;margin-top:8px}
 <section class="wide" data-tab="speed">
   <h2>Speed test</h2>
   <button id="speed">Start speed test</button>
+  <button id="halt" hidden>Stop</button>
   <select id="secs" aria-label="Test length"><option value="10">10 s each way<option value="20" selected>20 s each way<option value="40">40 s each way</select>
   <div class="bar"><i id="fill"></i></div>
   <div id="stage" aria-live="polite">Ready. A long test on a fast line can use hundreds of MB.</div>
@@ -80,6 +86,8 @@ canvas{display:block;width:100%;image-rendering:pixelated;margin-top:8px}
 <div>Busy, uploading<b id="sUl">--</b>ms</div>
   </div>
   <p>Probe loss counts web requests with no reply in 2 s. It is not true packet loss, which browsers can't see directly.</p>
+  <button id="card">Save result card</button>
+  <label><input type="checkbox" id="hide" checked> Hide my IP</label>
   <h2 style="margin-top:24px">Last 10 tests</h2>
   <div id="hist"></div>
   <button id="wipe">Clear history</button>
@@ -113,7 +121,7 @@ canvas{display:block;width:100%;image-rendering:pixelated;margin-top:8px}
   <dl id="leakOut"></dl>
 </section>
 <section class="wide" data-tab="ip"><h2>IP lookup</h2>
-  <input id="addr" placeholder="8.8.8.8" aria-label="IP address to look up">
+  <input id="addr" placeholder="8.8.8.8 or google.com" aria-label="IP address or domain to look up">
   <button id="find">Look up IP</button>
   <dl id="findOut"></dl>
   <div class="map"><canvas id="map" width="720" height="360" role="img" aria-label="World map showing the IP location"></canvas><i id="pin" hidden></i></div>
@@ -128,6 +136,7 @@ const $ = id => document.getElementById(id);
 const row = (list, k, v) => {
   const dt = document.createElement("dt"), dd = document.createElement("dd");
   dt.textContent = k; dd.textContent = v ?? "unknown";
+  if (k === "Error" || /no reply|lookup failed|Different IP/.test(v)) dd.className = "bad";
   $(list).append(dt, dd);
 };
 const clear = id => $(id).replaceChildren();
@@ -193,9 +202,12 @@ function graph(id, data, color) {
     g.globalAlpha = 1; g.fillRect(x * 3, 46 - h, 2, 2);
   }
 }
+let halt = new AbortController();
 async function transfer(up, secs) {
   const ctl = new AbortController(), data = [], pings = [], name = up ? "Up" : "Down";
   let bytes = 0, seen = 0, result = 0;
+  halt.signal.addEventListener("abort", () => ctl.abort(), { once: true });
+  if (halt.signal.aborted) ctl.abort();
   const blob = new Blob([new Uint8Array(1048576)]);
   const send = () => new Promise((ok, no) => {
     const x = new XMLHttpRequest(), stop = () => x.abort();
@@ -247,6 +259,9 @@ async function transfer(up, secs) {
 run("speed", async () => {
   for (const id of ["sDown", "sUp", "sPing", "sJit", "sLoss", "sDl", "sUl"]) $(id).textContent = "--";
   graph("gDown", []); graph("gUp", []);
+  halt = new AbortController();
+  $("stage").className = "";
+  $("halt").hidden = false;
   try {
     $("stage").textContent = "Checking latency and loss...";
     await probe();
@@ -257,6 +272,7 @@ run("speed", async () => {
       got.push(...await Promise.all(Array.from({ length: 10 }, probe)));
       $("fill").style.width = (i + 1) / 8 * 100 + "%";
     }
+    if (halt.signal.aborted) throw new Error("stopped");
     const ping = median(good);
     const jit = good.slice(1).reduce((a, v, i) => a + Math.abs(v - good[i]), 0) / Math.max(1, good.length - 1);
     const loss = got.filter(t => t === null).length;
@@ -264,11 +280,17 @@ run("speed", async () => {
     const secs = +$("secs").value;
     $("stage").textContent = "Measuring download...";
     const d = await transfer(false, secs);
+    if (halt.signal.aborted) throw new Error("stopped");
     $("stage").textContent = "Measuring upload...";
     const u = await transfer(true, secs);
+    if (halt.signal.aborted) throw new Error("stopped");
     save([{ at: Date.now(), down: d.mbps, up: u.mbps, ping: ms(ping), jit: ms(jit), loss }, ...load()].slice(0, 10));
     $("stage").textContent = "Done.";
-  } catch { $("stage").textContent = "Speed test stopped. Check your connection and try again."; }
+  } catch {
+    if (!halt.signal.aborted) $("stage").className = "bad";
+    $("stage").textContent = halt.signal.aborted ? "Stopped. Nothing was saved." : "Speed test failed. Check your connection and try again.";
+  }
+  $("halt").hidden = true;
 });
 
 function pin(lat, lon, text) {
@@ -301,7 +323,15 @@ fetch("https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/land-110m.json").then(r =>
 run("find", async () => {
   clear("findOut");
   try {
-    const r = await fetch("https://ipwho.is/" + encodeURIComponent($("addr").value.trim()), { signal: AbortSignal.timeout(8000) });
+    let q = $("addr").value.trim().replace(/^https?:\/\//i, "").split("/")[0];
+    if (/[a-z]/i.test(q) && !q.includes(":")) {
+      const n = await (await fetch("https://dns.google/resolve?type=A&name=" + encodeURIComponent(q), { signal: AbortSignal.timeout(5000) })).json();
+      const found = n.Answer?.find(a => a.type === 1);
+      if (!found) return row("findOut", "Error", "No IPv4 address found for " + q);
+      row("findOut", "Domain", q);
+      q = found.data;
+    }
+    const r = await fetch("https://ipwho.is/" + encodeURIComponent(q), { signal: AbortSignal.timeout(8000) });
     const d = await r.json();
     if (!d.success) return row("findOut", "Error", d.message || "Lookup failed");
     pin(d.latitude, d.longitude, `${d.ip}: ${d.city}, ${d.country}`);
@@ -358,6 +388,32 @@ run("leak", async () => {
     : [...found].every(ip => known.includes(ip)) ? "Same IP the website sees. With a VPN on, that's what you want."
     : "Different IP found. With a VPN on, this may be a leak.");
 });
+
+$("halt").onclick = () => halt.abort();
+for (const [box, button] of [["addr", "find"], ["host", "ping"], ["name", "dns"]])
+  $(box).onkeydown = e => { if (e.key === "Enter") $(button).click(); };
+$("card").onclick = async () => {
+  const last = load()[0];
+  if (!last) return $("stage").textContent = "Run a speed test first, then save the card.";
+  await document.fonts.load('40px "DotGothic16"');
+  const c = document.createElement("canvas");
+  c.width = 800; c.height = 500;
+  const g = c.getContext("2d");
+  const say = (text, x, y, size = 28, color = "#33ff66") => {
+    g.fillStyle = color; g.font = size + 'px "DotGothic16", monospace'; g.fillText(text, x, y);
+  };
+  g.fillStyle = "#000"; g.fillRect(0, 0, 800, 500);
+  g.strokeStyle = "#0f7a32"; g.lineWidth = 8; g.strokeRect(12, 12, 776, 476);
+  say("PIXELNET", 48, 80, 48);
+  say(new Date(last.at).toLocaleString(), 48, 118, 20, "#1fb84a");
+  say("Download", 48, 180); say(last.down + " Mbps", 48, 245, 56);
+  say("Upload", 430, 180); say(last.up + " Mbps", 430, 245, 56, "#ffd23f");
+  say(`Latency ${last.ping ?? "?"} ms   Jitter ${last.jit ?? "?"} ms   Probe loss ${last.loss ?? "?"}%`, 48, 325, 24, "#33ddff");
+  if (!$("hide").checked) say("IP " + myIP, 48, 385, 24);
+  say("Made by AziF", 48, 455, 20, "#1fb84a");
+  const a = document.createElement("a");
+  a.download = "pixelnet-result.png"; a.href = c.toDataURL(); a.click();
+};
 
 run("ping", async () => {
   clear("pingOut");
