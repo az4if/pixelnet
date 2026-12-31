@@ -14,6 +14,8 @@ export default {
         "Region": cf.region,
         "Country": cf.country,
         "Timezone": cf.timezone,
+        "Latitude": cf.latitude,
+        "Longitude": cf.longitude,
         "Edge server": cf.colo,
         "Protocol": cf.httpProtocol,
         "TLS": cf.tlsVersion,

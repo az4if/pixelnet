@@ -36,6 +36,16 @@ h1::after{content:"\2588";animation:blink 1s steps(1) infinite}
 @keyframes blink{50%{opacity:0}}
 @media(prefers-reduced-motion:reduce){section,h1::after{animation:none}}
 .h{margin:0 0 12px}.h b{display:block;height:8px;background:var(--g)}.h b+b{background:var(--dim);margin-top:2px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;margin-top:16px}
+.stats.small{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}
+.stats>div{border:3px solid var(--dim);padding:10px}
+.stats b{display:block;font-size:48px;line-height:1.2}.small b{font-size:32px}
+canvas{display:block;width:100%;image-rendering:pixelated;margin-top:8px}
+.map{position:relative;margin:12px 0;border:3px solid var(--dim)}
+.map canvas{margin:0}
+#pin{position:absolute;width:12px;height:12px;margin:-6px;background:#ffd23f;box-shadow:0 0 0 3px #000,0 0 0 6px #ffd23f;animation:blink 1s steps(1) infinite}
+#pin[hidden]{display:none}
+@media(prefers-reduced-motion:reduce){#pin{animation:none}}
 </style>
 </head>
 <body>
@@ -55,8 +65,21 @@ h1::after{content:"\2588";animation:blink 1s steps(1) infinite}
 <section class="wide" data-tab="speed">
   <h2>Speed test</h2>
   <button id="speed">Start speed test</button>
+  <select id="secs" aria-label="Test length"><option value="10">10 s each way<option value="20" selected>20 s each way<option value="40">40 s each way</select>
   <div class="bar"><i id="fill"></i></div>
-  <dl id="speedOut"></dl>
+  <div id="stage" aria-live="polite">Ready. A long test on a fast line can use hundreds of MB.</div>
+  <div class="stats">
+  <div>Download<b id="sDown">--</b>Mbps<canvas id="gDown" width="120" height="48"></canvas></div>
+<div>Upload<b id="sUp">--</b>Mbps<canvas id="gUp" width="120" height="48"></canvas></div>
+  </div>
+  <div class="stats small">
+  <div>Latency<b id="sPing">--</b>ms</div>
+<div>Jitter<b id="sJit">--</b>ms</div>
+<div>Probe loss<b id="sLoss">--</b>%</div>
+<div>Busy, downloading<b id="sDl">--</b>ms</div>
+<div>Busy, uploading<b id="sUl">--</b>ms</div>
+  </div>
+  <p>Probe loss counts web requests with no reply in 2 s. It is not true packet loss, which browsers can't see directly.</p>
   <h2 style="margin-top:24px">Last 10 tests</h2>
   <div id="hist"></div>
   <button id="wipe">Clear history</button>
@@ -89,9 +112,17 @@ h1::after{content:"\2588";animation:blink 1s steps(1) infinite}
   <button id="leak">Check for leak</button>
   <dl id="leakOut"></dl>
 </section>
+<section class="wide" data-tab="ip"><h2>IP lookup</h2>
+  <input id="addr" placeholder="8.8.8.8" aria-label="IP address to look up">
+  <button id="find">Look up IP</button>
+  <dl id="findOut"></dl>
+  <div class="map"><canvas id="map" width="720" height="360" role="img" aria-label="World map showing the IP location"></canvas><i id="pin" hidden></i></div>
+  <div id="pinText" aria-live="polite"></div>
+</section>
 <section class="wide" data-tab="ip"><h2>Your device</h2><dl id="dev"></dl></section>
 <footer class="wide" style="text-align:center">Made by AziF</footer>
 </main>
+<script src="https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const row = (list, k, v) => {
@@ -120,6 +151,7 @@ const lookups = [4, 6].map(v => {
 });
 const own = fetch("/api/ip").then(r => r.json()).then(d => {
   myIP = d["IP address"] || "";
+  if (d.Latitude) pin(+d.Latitude, +d.Longitude, "Your IP, approximate location");
   $("ip").textContent = myIP || "IP not available locally";
   Object.entries(d).forEach(([k, v]) => row("info", k, v));
 }).catch(() => $("ip").textContent = "Couldn't get your IP. Reload to retry.");
@@ -148,43 +180,135 @@ run("lat", async () => {
   } catch { row("latOut", "Error", "Test failed. Check your connection."); }
 });
 
-async function measure(kind) {
-  const ctl = new AbortController(), start = performance.now(), ms = 8000;
-  let bytes = 0;
-  const mbps = () => bytes * 8 / 1e6 / ((performance.now() - start) / 1000);
-  const tick = setInterval(() => {
-    $("fill").style.width = Math.min(100, (performance.now() - start) / ms * 100) + "%";
-    $("speed").textContent = `${kind}: ${mbps().toFixed(1)} Mbps`;
-  }, 200);
-  const stop = setTimeout(() => ctl.abort(), ms);
-  const blob = new Blob([new Uint8Array(262144)]);
-  const worker = async () => {
-    while (!ctl.signal.aborted) {
-      const r = await fetch(kind === "Download" ? "/api/down?" + Math.random() : "/api/up",
-        { signal: ctl.signal, cache: "no-store", ...(kind === "Upload" && { method: "POST", body: blob }) });
-      if (!r.ok) throw new Error(r.status);
-      if (kind === "Upload") bytes += blob.size;
-      else for (const rd = r.body.getReader();;) {
-        const { done, value } = await rd.read();
-        if (done) break;
-        bytes += value.length;
-      }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const median = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+const probe = () => timed("/api/ping?" + Math.random(), { signal: AbortSignal.timeout(2000) }).catch(() => null);
+const ms = v => v === undefined ? "--" : v.toFixed(1);
+function graph(id, data, color) {
+  const g = $(id).getContext("2d"), max = Math.max(1, ...data);
+  g.clearRect(0, 0, 120, 48);
+  for (let x = 0; x < 40 && data.length; x++) {
+    const h = Math.round(data[Math.floor(x * data.length / 40)] / max * 23) * 2;
+    g.fillStyle = color; g.globalAlpha = .4; g.fillRect(x * 3, 48 - h, 2, h);
+    g.globalAlpha = 1; g.fillRect(x * 3, 46 - h, 2, 2);
+  }
+}
+async function transfer(up, secs) {
+  const ctl = new AbortController(), data = [], pings = [], name = up ? "Up" : "Down";
+  let bytes = 0, seen = 0, result = 0;
+  const blob = new Blob([new Uint8Array(1048576)]);
+  const send = () => new Promise((ok, no) => {
+    const x = new XMLHttpRequest(), stop = () => x.abort();
+    let done = 0;
+    ctl.signal.addEventListener("abort", stop, { once: true });
+    x.upload.onprogress = e => { bytes += e.loaded - done; done = e.loaded; };
+    x.onload = () => x.status === 204 ? ok() : no(new Error(x.status));
+    x.onerror = no; x.onabort = ok;
+    x.onloadend = () => ctl.signal.removeEventListener("abort", stop);
+    x.open("POST", "/api/up"); x.send(blob);
+  });
+  const get = async () => {
+    const r = await fetch("/api/down?" + Math.random(), { signal: ctl.signal, cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    for (const rd = r.body.getReader();;) {
+      const { done, value } = await rd.read();
+      if (done) return;
+      bytes += value.length;
     }
   };
+  const worker = async () => { while (!ctl.signal.aborted) await (up ? send() : get()); };
+  const start = performance.now();
+  let last = start;
+  const tick = setInterval(() => {
+    const now = performance.now();
+    data.push((bytes - seen) * 8 / 1000 / (now - last));
+    seen = bytes; last = now;
+    const used = data.slice(data.length > 8 ? 6 : 0).sort((a, b) => a - b);
+    result = used[Math.floor(used.length * .9)];
+    $("s" + name).textContent = result.toFixed(1);
+    graph("g" + name, data, up ? "#ffd23f" : "#33ff66");
+    $("fill").style.width = Math.min(100, (now - start) / secs / 10) + "%";
+  }, 250);
+  const stop = setTimeout(() => ctl.abort(), secs * 1000);
+  const watch = (async () => {
+    while (!ctl.signal.aborted) {
+      const t = await probe();
+      if (t !== null && !ctl.signal.aborted) pings.push(t);
+      $(up ? "sUl" : "sDl").textContent = ms(median(pings));
+      await sleep(400);
+    }
+  })();
   try { await Promise.all([worker(), worker(), worker(), worker()]); }
   catch (e) { if (!ctl.signal.aborted) throw e; }
   finally { clearInterval(tick); clearTimeout(stop); ctl.abort(); }
-  return mbps().toFixed(1) + " Mbps";
+  await watch;
+  return { mbps: +result.toFixed(1), ping: median(pings) };
 }
 run("speed", async () => {
-  clear("speedOut");
+  for (const id of ["sDown", "sUp", "sPing", "sJit", "sLoss", "sDl", "sUl"]) $(id).textContent = "--";
+  graph("gDown", []); graph("gUp", []);
   try {
-    row("speedOut", "Download", await measure("Download"));
-    row("speedOut", "Upload", await measure("Upload"));
-    const [down, up] = [...$("speedOut").querySelectorAll("dd")].map(e => parseFloat(e.textContent));
-    save([{ at: Date.now(), down, up }, ...load()].slice(0, 10));
-  } catch { row("speedOut", "Error", "Speed test stopped. Try again."); }
-  $("speed").textContent = "Start speed test";
+    $("stage").textContent = "Checking latency and loss...";
+    await probe();
+    const got = [];
+    for (let i = 0; i < 20; i++) got.push(await probe());
+    const good = got.filter(t => t !== null);
+    for (let i = 0; i < 8; i++) {
+      got.push(...await Promise.all(Array.from({ length: 10 }, probe)));
+      $("fill").style.width = (i + 1) / 8 * 100 + "%";
+    }
+    const ping = median(good);
+    const jit = good.slice(1).reduce((a, v, i) => a + Math.abs(v - good[i]), 0) / Math.max(1, good.length - 1);
+    const loss = got.filter(t => t === null).length;
+    $("sPing").textContent = ms(ping); $("sJit").textContent = ms(jit); $("sLoss").textContent = loss;
+    const secs = +$("secs").value;
+    $("stage").textContent = "Measuring download...";
+    const d = await transfer(false, secs);
+    $("stage").textContent = "Measuring upload...";
+    const u = await transfer(true, secs);
+    save([{ at: Date.now(), down: d.mbps, up: u.mbps, ping: ms(ping), jit: ms(jit), loss }, ...load()].slice(0, 10));
+    $("stage").textContent = "Done.";
+  } catch { $("stage").textContent = "Speed test stopped. Check your connection and try again."; }
+});
+
+function pin(lat, lon, text) {
+  const el = $("pin");
+  el.hidden = false;
+  el.style.left = (lon + 180) / 3.6 + "%";
+  el.style.top = (90 - lat) / 1.8 + "%";
+  $("pinText").textContent = text;
+}
+fetch("https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/land-110m.json").then(r => r.json()).then(world => {
+  const small = document.createElement("canvas");
+  small.width = 180; small.height = 90;
+  const s = small.getContext("2d");
+  s.beginPath();
+  for (const { geometry } of topojson.feature(world, world.objects.land).features) {
+    const polys = geometry.type === "Polygon" ? [geometry.coordinates] : geometry.coordinates;
+    for (const ring of polys.flat()) {
+      ring.forEach(([lon, lat], i) => s[i ? "lineTo" : "moveTo"]((lon + 180) / 2, (90 - lat) / 2));
+      s.closePath();
+    }
+  }
+  s.fill("evenodd");
+  const px = s.getImageData(0, 0, 180, 90).data, g = $("map").getContext("2d");
+  g.fillStyle = "#1fb84a";
+  for (let y = 0; y < 90; y++)
+    for (let x = 0; x < 180; x++)
+      if (px[(y * 180 + x) * 4 + 3] > 100) g.fillRect(x * 4, y * 4, 3, 3);
+}).catch(() => $("pinText").textContent = "Map could not load. Reload to retry.");
+
+run("find", async () => {
+  clear("findOut");
+  try {
+    const r = await fetch("https://ipwho.is/" + encodeURIComponent($("addr").value.trim()), { signal: AbortSignal.timeout(8000) });
+    const d = await r.json();
+    if (!d.success) return row("findOut", "Error", d.message || "Lookup failed");
+    pin(d.latitude, d.longitude, `${d.ip}: ${d.city}, ${d.country}`);
+    Object.entries({ IP: d.ip, Type: d.type, Country: d.country, Region: d.region, City: d.city,
+      ISP: d.connection?.isp, Organisation: d.connection?.org, ASN: d.connection?.asn, Timezone: d.timezone?.id,
+      "Approx. location": `${d.latitude}, ${d.longitude}` }).forEach(([k, v]) => row("findOut", k, v));
+  } catch { row("findOut", "Error", "Lookup service did not respond. Try again later."); }
 });
 
 function load() { try { return JSON.parse(localStorage.speeds) || []; } catch { return []; } }
@@ -208,7 +332,7 @@ $("report").onclick = async () => {
   const lines = id => [...$(id).querySelectorAll("dt")].map(k => `${k.textContent}: ${k.nextElementSibling.textContent}`);
   const last = load()[0];
   const text = ["PixelNet report, " + new Date().toLocaleString(), ...lines("info"),
-    last ? `Last speed test (${new Date(last.at).toLocaleString()}): down ${last.down} Mbps, up ${last.up} Mbps` : "Speed: not tested",
+    last ? `Last speed test (${new Date(last.at).toLocaleString()}): down ${last.down} Mbps, up ${last.up} Mbps, latency ${last.ping ?? "?"} ms, jitter ${last.jit ?? "?"} ms, probe loss ${last.loss ?? "?"}%` : "Speed: not tested",
     ...lines("latOut").map(l => "Latency " + l)].join("\n");
   try { await navigator.clipboard.writeText(text); $("report").textContent = "Copied"; }
   catch { $("report").textContent = "Copy failed"; }
