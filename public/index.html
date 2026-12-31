@@ -82,6 +82,7 @@ input[type=checkbox]:checked{background:var(--g);box-shadow:inset 0 0 0 3px #000
   <h1>PIXELNET</h1>
   <p id="ip" aria-live="polite">finding your IP...</p>
   <div id="sub"></div>
+  <div id="vpn" aria-live="polite"></div>
   <button id="copy">Copy IP</button>
   <button id="report">Copy report</button>
 </header>
@@ -143,7 +144,8 @@ input[type=checkbox]:checked{background:var(--g);box-shadow:inset 0 0 0 3px #000
   <dl id="dnsOut"></dl>
 </section>
 
-<section data-tab="net"><h2>VPN leak check</h2>
+<section data-tab="net"><h2>VPN check</h2>
+  <dl id="vpnOut"></dl>
   <button id="leak">Check for leak</button>
   <dl id="leakOut"></dl>
 </section>
@@ -187,6 +189,7 @@ const lookups = [4, 6].map(v => {
 });
 const own = fetch("/api/ip").then(r => r.json()).then(d => {
   myIP = d["IP address"] || "";
+  if (d.ISP) vpnCheck(d);
   $("sub").textContent = [d.ISP, d.City, d.Country].filter(Boolean).join(", ");
   if (d.Latitude) pin(+d.Latitude, +d.Longitude, "Your IP, approximate location");
   $("ip").textContent = myIP || "IP not available locally";
@@ -405,6 +408,21 @@ fetch("https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/land-110m.json").then(r =>
       if (px[(y * 180 + x) * 4 + 3] > 100) g.fillRect(x * 4, y * 4, 3, 3);
 }).catch(() => $("pinText").textContent = "Map could not load. Reload to retry.");
 
+function vpnCheck(d) {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const offset = tz => new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "longOffset" })
+    .formatToParts().find(p => p.type === "timeZoneName").value;
+  const server = /vpn|proxy|hosting|datacent|data cent|server|cloud|m247|datacamp|digitalocean|ovh|hetzner|linode|akamai|vultr|amazon|google|microsoft|oracle|leaseweb|mullvad|nord|proton/i.test(d.ISP);
+  const moved = Boolean(d.Timezone) && offset(zone) !== offset(d.Timezone);
+  const verdict = server && moved ? "VPN or proxy very likely" : server || moved ? "VPN or proxy possible" : "No sign of a VPN";
+  $("vpn").textContent = verdict;
+  $("vpn").style.color = server || moved ? "#ffd23f" : "#33ff66";
+  clear("vpnOut");
+  row("vpnOut", "Verdict", verdict);
+  row("vpnOut", "Network", server ? d.ISP + " looks like a VPN, cloud or hosting network" : d.ISP + " does not look like a VPN or hosting network");
+  row("vpnOut", "Time zone", moved ? `Your device (${zone}) differs from your IP (${d.Timezone})` : "Your device matches your IP");
+}
+
 run("find", async () => {
   clear("findOut");
   try {
@@ -470,8 +488,8 @@ run("leak", async () => {
   const known = [myIP, ...[...$("info").querySelectorAll("dd")].slice(0, 2).map(e => e.textContent)];
   found.forEach(ip => row("leakOut", "WebRTC IP", ip));
   row("leakOut", "Result", !found.size ? "No public IP seen. It may be blocked, so this is not proof."
-    : [...found].every(ip => known.includes(ip)) ? "Same IP the website sees. With a VPN on, that's what you want."
-    : "Different IP found. With a VPN on, this may be a leak.");
+    : [...found].every(ip => known.includes(ip)) ? "No WebRTC leak: it shows the same IP as the website. If your VPN is on, check that this is the VPN's IP."
+    : "Different IP found. If your VPN is on, your real IP may be leaking.");
 });
 
 $("halt").onclick = () => halt.abort();
