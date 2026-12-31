@@ -66,6 +66,14 @@ input,select,button{min-height:42px;margin-bottom:6px}input[type=checkbox]{min-h
 #speed{font-size:22px;padding:8px 28px}
 footer{border-top:3px solid var(--dim);padding-top:12px;color:#1fb84a}
 @media(max-width:480px){body{padding:10px}nav button{padding:4px}}
+input[type=checkbox]{appearance:none;width:22px;height:22px;padding:0;margin:0 8px 0 4px;vertical-align:middle;cursor:pointer}
+input[type=checkbox]:checked{background:var(--g);box-shadow:inset 0 0 0 3px #000}
+::-webkit-scrollbar{width:16px;height:16px}
+::-webkit-scrollbar-track{background:#000;border-left:3px solid var(--dim)}
+::-webkit-scrollbar-thumb{background:repeating-linear-gradient(var(--g) 0 6px,#000 6px 9px);border:3px solid #000}
+@supports not selector(::-webkit-scrollbar){html{scrollbar-color:#33ff66 #000}}
+#dial{max-width:360px;margin:12px auto}
+.q i{display:inline-block;width:24px;height:16px;margin:4px 4px 4px 0;border:2px solid var(--dim)}.q i.on{background:var(--g);border-color:var(--g)}
 </style>
 </head>
 <body>
@@ -90,6 +98,7 @@ footer{border-top:3px solid var(--dim);padding-top:12px;color:#1fb84a}
   <select id="secs" aria-label="Test length"><option value="10">10 s each way<option value="20" selected>20 s each way<option value="40">40 s each way</select>
   <div class="bar"><i id="fill"></i></div>
   <div id="stage" aria-live="polite">Ready. A long test on a fast line can use hundreds of MB.</div>
+  <canvas id="dial" width="240" height="140" role="img" aria-label="Live speed dial"></canvas>
   <div class="stats">
   <div>Download<b id="sDown">--</b>Mbps<canvas id="gDown" width="120" height="48"></canvas></div>
 <div>Upload<b id="sUp">--</b>Mbps<canvas id="gUp" width="120" height="48"></canvas></div>
@@ -101,6 +110,7 @@ footer{border-top:3px solid var(--dim);padding-top:12px;color:#1fb84a}
 <div>Busy, downloading<b id="sDl">--</b>ms</div>
 <div>Busy, uploading<b id="sUl">--</b>ms</div>
   </div>
+  <div class="stats q" id="quality"></div>
   <p>Probe loss counts web requests with no reply in 2 s. It is not true packet loss, which browsers can't see directly.</p>
   <button id="card">Save result card</button>
   <label><input type="checkbox" id="hide" checked> Hide my IP</label>
@@ -221,6 +231,59 @@ function graph(id, data, color) {
   }
 }
 let halt = new AbortController();
+let target = 0, shown = 0, tone = "#33ff66", spinning = 0;
+function paintDial() {
+  const g = $("dial").getContext("2d"), at = v => Math.PI * (1 + Math.min(1, Math.log10(1 + v) / 3));
+  g.clearRect(0, 0, 240, 140);
+  const dot = (angle, radius, size, color) => {
+    g.fillStyle = color;
+    g.fillRect(Math.round(120 + Math.cos(angle) * radius - size / 2), Math.round(108 + Math.sin(angle) * radius - size / 2), size, size);
+  };
+  for (let i = 0; i <= 30; i++) {
+    const angle = Math.PI * (1 + i / 30);
+    dot(angle, 92, 8, angle <= at(shown) && shown > .1 ? tone : "#0d4d22");
+  }
+  g.font = '12px "DotGothic16", monospace'; g.textAlign = "center"; g.fillStyle = "#1fb84a";
+  for (const v of [0, 10, 100, 1000]) g.fillText(v, 120 + Math.cos(at(v)) * 70, 112 + Math.sin(at(v)) * 70);
+  for (let r = 0; r < 56; r += 5) dot(at(shown), r, 5, tone);
+  g.fillStyle = tone; g.font = '20px "DotGothic16", monospace';
+  g.fillText(shown.toFixed(1) + " Mbps", 120, 134);
+}
+function dial(v, color = tone) {
+  target = v; tone = color;
+  cancelAnimationFrame(spinning);
+  const step = () => {
+    shown += (target - shown) * .15;
+    if (Math.abs(target - shown) < .1) shown = target;
+    paintDial();
+    if (shown !== target) spinning = requestAnimationFrame(step);
+  };
+  step();
+}
+dial(0);
+function quality(down, up, ping, jit, loss, busy) {
+  const speed = (v, steps) => 1 + steps.filter(x => v >= x).length;
+  const clamp = v => Math.max(1, v);
+  const video = speed(down, [3, 5, 15, 40]);
+  const game = clamp(5 - [ping > 30, ping > 80, ping > 150, jit > 10, jit > 30, loss > 1, busy - ping > 100].filter(Boolean).length);
+  const call = clamp(speed(Math.min(down, up), [1, 2, 4, 10]) - [jit > 30, loss > 1, ping > 150].filter(Boolean).length);
+  $("quality").replaceChildren(...[
+    ["Streaming", video, video >= 4 ? "Good for 4K video" : video >= 3 ? "Good for HD video" : "Low resolution only"],
+    ["Gaming", game, game >= 4 ? "Good for online games" : game === 3 ? "Playable" : "Expect lag"],
+    ["Video calls", call, call >= 4 ? "Good for HD calls" : call === 3 ? "Fine for normal calls" : "Calls may break up"],
+  ].map(([name, score, verdict]) => {
+    const card = document.createElement("div"), note = document.createElement("div");
+    card.append(name, document.createElement("br"));
+    for (let i = 0; i < 5; i++) {
+      const block = document.createElement("i");
+      if (i < score) block.className = "on";
+      card.append(block);
+    }
+    note.textContent = verdict;
+    card.append(note);
+    return card;
+  }));
+}
 async function transfer(up, secs) {
   const ctl = new AbortController(), data = [], pings = [], name = up ? "Up" : "Down";
   let bytes = 0, seen = 0, result = 0;
@@ -256,6 +319,7 @@ async function transfer(up, secs) {
     const used = data.slice(data.length > 8 ? 6 : 0).sort((a, b) => a - b);
     result = used[Math.floor(used.length * .9)];
     $("s" + name).textContent = result.toFixed(1);
+    dial(data.at(-1), up ? "#ffd23f" : "#33ff66");
     graph("g" + name, data, up ? "#ffd23f" : "#33ff66");
     $("fill").style.width = Math.min(100, (now - start) / secs / 10) + "%";
   }, 250);
@@ -277,6 +341,7 @@ async function transfer(up, secs) {
 run("speed", async () => {
   for (const id of ["sDown", "sUp", "sPing", "sJit", "sLoss", "sDl", "sUl"]) $(id).textContent = "--";
   graph("gDown", []); graph("gUp", []);
+  $("quality").replaceChildren(); dial(0, "#33ff66");
   halt = new AbortController();
   $("stage").className = "";
   $("halt").hidden = false;
@@ -303,7 +368,9 @@ run("speed", async () => {
     const u = await transfer(true, secs);
     if (halt.signal.aborted) throw new Error("stopped");
     save([{ at: Date.now(), down: d.mbps, up: u.mbps, ping: ms(ping), jit: ms(jit), loss }, ...load()].slice(0, 10));
-    $("stage").textContent = "Done.";
+    quality(d.mbps, u.mbps, ping, jit, loss, Math.max(d.ping ?? ping, u.ping ?? ping));
+    dial(d.mbps, "#33ff66");
+    $("stage").textContent = "Done. The dial shows your download speed.";
   } catch {
     if (!halt.signal.aborted) $("stage").className = "bad";
     $("stage").textContent = halt.signal.aborted ? "Stopped. Nothing was saved." : "Speed test failed. Check your connection and try again.";
